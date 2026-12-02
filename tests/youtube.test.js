@@ -4,6 +4,21 @@ import { scriptValue, parsePage, fetchSource, fetchSnapshot } from '../src/youtu
 import { CHANNEL, OTHER_CHANNEL, ENV, short, post, continuation, page, html } from './helpers.js';
 import { readConfig } from '../src/config.js';
 
+async function loggedErrors(callback) {
+  const original = console.error, lines = [];
+  console.error = (...args) => lines.push(args.map(String).join(' '));
+  try { await callback(); } finally { console.error = original; }
+  return lines;
+}
+function streamResponse(text, cancel) {
+  const chunk = new TextEncoder().encode(text);
+  let sent = false;
+  return { ok: true, body: { getReader: () => ({
+    read: async () => sent ? { done: true } : (sent = true, { done: false, value: chunk }),
+    cancel
+  }) } };
+}
+
 test('parses literal and escaped JSON without executing page scripts', () => {
   const data = { text: 'braces } and quotes "' };
   for (const escaped of [false, true]) assert.deepEqual(scriptValue(html(data, { escaped }), /var ytInitialData = /), data);
@@ -32,6 +47,13 @@ test('post embeds use the largest safe image from the first image attachment', (
   post('Ugmalformed_______', image({ changed: true }))], 'posts');
   assert.deepEqual(p.items.map(i => i.image), ['https://yt3.ggpht.com/large', 'https://yt3.ggpht.com/first', null, null, null]);
   assert.equal(parsePage([short()], 'shorts').items[0].image, 'https://i.ytimg.com/vi/abcDEF_1234/hqdefault.jpg');
+});
+test('invalid thumbnail URLs are skipped but unexpected URL conversion errors propagate', () => {
+  const image = thumbnails => ({ backstageImageRenderer: { image: { thumbnails } } });
+  const parsed = parsePage([post('Ugthumbnail________', image([{ url: 'http://[', width: 100 }, { url: 'https://yt3.ggpht.com/valid', width: 50 }]))], 'posts');
+  assert.equal(parsed.items[0].image, 'https://yt3.ggpht.com/valid');
+  const hostile = { url: { toString() { throw new RangeError('hostile conversion'); } } };
+  assert.throws(() => parsePage([post('Ughostile_________', image([hostile]))], 'posts'), RangeError);
 });
 test('comments, refresh tokens and sort commands are not page continuations', () => {
   const p = post(); p.backstagePostThreadRenderer.comments = continuation('comments');
@@ -72,6 +94,15 @@ test('HTTP errors, consent, wrong tabs and oversized pages fail closed', async (
   const wrong = page('shorts', [short()]); wrong.contents.twoColumnBrowseResultsRenderer.tabs[1].tabRenderer.selected = false;
   for (const r of [new Response('failed', { status: 503 }), new Response('<html>Consent</html>'), new Response(html(wrong)), new Response('x'.repeat(4 * 1024 * 1024 + 1))])
     await assert.rejects(fetchSource(ENV.SHORTS_URL, 'shorts', async () => r));
+});
+test('response reader cleanup failure is logged without discarding a valid page', async () => {
+  const lines = await loggedErrors(async () => {
+    const result = await fetchSource(ENV.SHORTS_URL, 'shorts', async () => streamResponse(html(page('shorts', [short()])),
+      async () => { throw new Error('cleanup failed secret'); }));
+    assert.equal(result.items.length, 1);
+  });
+  assert.ok(lines.some(line => line.includes('YouTube response body cancel failed') && line.includes('initial page') && line.includes('Error')));
+  assert.ok(!lines.join('\n').includes('secret'));
 });
 test('both tabs must resolve to the same real channel ID', async () => {
   await assert.rejects(fetchSnapshot(readConfig(ENV), async url => url.includes('/shorts') ? new Response(html(page('shorts', [short()])))

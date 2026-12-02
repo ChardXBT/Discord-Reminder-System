@@ -9,6 +9,12 @@ import { CHANNEL, OTHER_CHANNEL, ENV, storage, item, snapshot, success } from '.
 
 const config = readConfig(ENV);
 const rows = s => [...s.sql.exec('SELECT * FROM items ORDER BY rowid')];
+async function loggedErrors(callback) {
+  const original = console.error, lines = [];
+  console.error = (...args) => lines.push(args.map(String).join(' '));
+  try { await callback(); } finally { console.error = original; }
+  return lines;
+}
 async function baseline(e, items = [item('old')]) {
   return e.run(config, 'first', { snapshot: snapshot(items), request: () => { throw new Error('Unexpected delivery'); } });
 }
@@ -83,6 +89,54 @@ test('rate-limit delays are bounded even when Discord returns unusable values', 
     assert.equal(rows(s).at(-1).status, 'pending');
     assert.equal(rows(s).at(-1).retry_at, 1000 + delay); s.db.close();
   }
+});
+
+test('malformed rate-limit body is logged while keeping the 60 second fallback', async () => {
+  const s = storage(), e = new ReminderEngine(s); await baseline(e);
+  const lines = await loggedErrors(async () => {
+    const result = await e.run(config, 'second', {
+      snapshot: snapshot([item('new')]), now: () => 1000,
+      request: async () => new Response('not JSON secret', { status: 429 })
+    });
+    assert.equal(result.status, 'rate-limited');
+  });
+  assert.equal(rows(s).at(-1).retry_at, 61000);
+  assert.ok(lines.some(line => line.includes('Discord rate-limit response parse failed') && line.includes('shorts:new') && line.includes('SyntaxError')));
+  assert.ok(!lines.join('\n').includes('secret'));
+  s.db.close();
+});
+
+test('malformed delivery confirmation is logged with item context before review fallback', async () => {
+  const s = storage(), e = new ReminderEngine(s); await baseline(e);
+  const lines = await loggedErrors(async () => {
+    const result = await e.run(config, 'second', {
+      snapshot: snapshot([item('new')]),
+      request: async () => new Response('not JSON secret')
+    });
+    assert.equal(result.status, 'needs-review');
+  });
+  assert.equal(rows(s).at(-1).status, 'uncertain');
+  assert.ok(lines.some(line => line.includes('Discord delivery uncertain') && line.includes('shorts:new') &&
+    line.includes('confirmation parse failed') && line.includes('SyntaxError')));
+  assert.ok(!lines.join('\n').includes('secret'));
+  s.db.close();
+});
+
+test('failed Discord response cleanup is logged without changing review fallback', async () => {
+  const s = storage(), e = new ReminderEngine(s); await baseline(e);
+  const response = {
+    status: 200, ok: true,
+    json: async () => ({ id: 'not-a-number' }),
+    body: { cancel: async () => { throw new Error('cleanup failed secret'); } }
+  };
+  const lines = await loggedErrors(async () => {
+    const result = await e.run(config, 'second', { snapshot: snapshot([item('new')]), request: async () => response });
+    assert.equal(result.status, 'needs-review');
+  });
+  assert.equal(rows(s).at(-1).status, 'uncertain');
+  assert.ok(lines.some(line => line.includes('Discord response cleanup failed') && line.includes('shorts:new') && line.includes('Error')));
+  assert.ok(!lines.join('\n').includes('secret'));
+  s.db.close();
 });
 
 test('a later window resumes a rate-limited queue and includes newly discovered content', async () => {
