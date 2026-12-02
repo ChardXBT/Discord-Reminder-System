@@ -139,6 +139,22 @@ test('failed Discord response cleanup is logged without changing review fallback
   s.db.close();
 });
 
+test('failed Discord requests are logged with their error type before review fallback', async () => {
+  const s = storage(), e = new ReminderEngine(s); await baseline(e);
+  const lines = await loggedErrors(async () => {
+    const result = await e.run(config, 'second', {
+      snapshot: snapshot([item('new')]),
+      request: async () => { throw new TypeError('network failed secret'); }
+    });
+    assert.equal(result.status, 'needs-review');
+  });
+  assert.equal(rows(s).at(-1).status, 'uncertain');
+  assert.ok(lines.some(line => line.includes('Discord delivery uncertain') && line.includes('shorts:new') &&
+    line.includes('request failed') && line.includes('TypeError')));
+  assert.ok(!lines.join('\n').includes('secret'));
+  s.db.close();
+});
+
 test('a later window resumes a rate-limited queue and includes newly discovered content', async () => {
   const s = storage(); let e = new ReminderEngine(s); await baseline(e);
   await e.run(config, 'second', {
