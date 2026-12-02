@@ -14,7 +14,11 @@ function streamResponse(text, cancel) {
   const chunk = new TextEncoder().encode(text);
   let sent = false;
   return { ok: true, body: { getReader: () => ({
-    read: async () => sent ? { done: true } : (sent = true, { done: false, value: chunk }),
+    read: async () => {
+      if (sent) return { done: true };
+      sent = true;
+      return { done: false, value: chunk };
+    },
     cancel
   }) } };
 }

@@ -229,9 +229,9 @@ export class ReminderEngine {
         await this.storage.sync();
         throw new Error(`Discord rejected delivery: HTTP ${response.status}`);
       }
-      let message, confirmationError;
+      let message, confirmationErrorType;
       try { message = response.ok ? await response.json() : null; }
-      catch (error) { confirmationError = errorType(error); }
+      catch (error) { confirmationErrorType = errorType(error); }
       if (!message || !/^\d+$/.test(message.id || '')) {
         await response.body?.cancel().catch(error => {
           console.error('Discord response cleanup failed', item.id, errorType(error));
@@ -239,7 +239,7 @@ export class ReminderEngine {
         this.transition(item.id, ITEM_STATUS.SENDING, ITEM_STATUS.UNCERTAIN);
         await this.storage.sync();
         console.error('Discord delivery uncertain', item.id,
-          confirmationError ? `confirmation parse failed (${confirmationError})` : 'missing or invalid message id');
+          confirmationErrorType ? `confirmation parse failed (${confirmationErrorType})` : 'missing or invalid message id');
         continue;
       }
       this.transition(item.id, ITEM_STATUS.SENDING, ITEM_STATUS.SENT, { message_id: message.id });
