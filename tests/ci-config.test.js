@@ -46,19 +46,59 @@ function parseNodeVersionValue(value) {
 }
 
 function extractWorkflowNodeVersions(text) {
-  const versions = [];
+  const entries = [];
   let usesNodeVersionFile = false;
-  for (const line of text.split(/\r?\n/)) {
-    const uncommented = stripYamlComment(line);
-    if (/^\s*node-version-file\s*:/.test(uncommented)) usesNodeVersionFile = true;
-    const match = /^\s*node-version\s*:\s*(.*?)\s*$/.exec(uncommented);
-    if (!match || !match[1] || match[1].includes('${{')) continue;
-    versions.push(...parseNodeVersionValue(match[1]));
+  let matrixIndent = null;
+  let matrixListIndent = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = stripYamlComment(rawLine);
+    if (!line.trim()) continue;
+    const indent = /^ */.exec(line)[0].length;
+    const trimmed = line.trim();
+    if (matrixIndent !== null && indent <= matrixIndent) {
+      matrixIndent = null;
+      matrixListIndent = null;
+    }
+    if (/^matrix\s*:\s*$/.test(trimmed)) {
+      matrixIndent = indent;
+      matrixListIndent = null;
+      continue;
+    }
+    const flowMatrix = /(?:^|[{,]\s*)matrix\s*:\s*\{[^{}]*?\bnode-version\s*:\s*(\[[^\]]*\]|[^,}]+?)\s*[,}]/.exec(trimmed);
+    if (flowMatrix) {
+      for (const version of parseNodeVersionValue(flowMatrix[1])) entries.push({ version, inMatrix: true });
+      continue;
+    }
+    if (/^node-version-file\s*:/.test(trimmed)) usesNodeVersionFile = true;
+    if (matrixIndent !== null && matrixListIndent !== null) {
+      if (indent < matrixListIndent || (indent === matrixListIndent && !trimmed.startsWith('- '))) matrixListIndent = null;
+      else if (trimmed.startsWith('- ')) {
+        for (const version of parseNodeVersionValue(trimmed.slice(2))) entries.push({ version, inMatrix: true });
+        continue;
+      }
+    }
+    const match = /^node-version\s*:\s*(.*?)\s*$/.exec(trimmed);
+    if (!match) continue;
+    const inMatrix = matrixIndent !== null && indent > matrixIndent;
+    if (!match[1]) {
+      if (inMatrix) matrixListIndent = indent;
+      continue;
+    }
+    if (match[1].includes('${{')) continue;
+    for (const version of parseNodeVersionValue(match[1])) entries.push({ version, inMatrix });
   }
   if (usesNodeVersionFile) {
     throw new Error('CI workflow must use explicit node-version matrix entries; node-version-file hides the tested versions from this check');
   }
-  return versions;
+  return entries;
+}
+
+function versionList(entries) {
+  return entries.map(entry => entry.version);
+}
+
+function matrixVersionList(entries) {
+  return entries.filter(entry => entry.inMatrix).map(entry => entry.version);
 }
 
 function minimumEngineVersion(range) {
@@ -89,16 +129,17 @@ function topLevelYamlBlock(text, key) {
 
 test('CI tests the exact minimum Node.js version promised by package.json engines', () => {
   const minimum = minimumEngineVersion(packageJson.engines.node);
-  const versions = extractWorkflowNodeVersions(workflowText);
+  const entries = extractWorkflowNodeVersions(workflowText);
+  const matrixVersions = matrixVersionList(entries);
   assert.ok(
-    versions.includes(minimum),
-    `expected CI node-version matrix to include minimum Node.js ${minimum} from engines; found ${versions.join(', ') || 'no literal versions'}`
+    matrixVersions.includes(minimum),
+    `expected CI node-version matrix to include minimum Node.js ${minimum} from engines; matrix contains ${matrixVersions.join(', ') || 'no literal versions'}; all literal node-version entries: ${versionList(entries).join(', ') || 'none'}`
   );
 });
 
 test('CI also tests the README-recommended Node.js major', () => {
   const major = recommendedNodeMajor(readmeText);
-  const versions = extractWorkflowNodeVersions(workflowText);
+  const versions = versionList(extractWorkflowNodeVersions(workflowText));
   assert.ok(
     versions.some(version => version.split('.')[0] === major),
     `expected CI node-version matrix to include recommended Node.js major ${major}; found ${versions.join(', ') || 'no literal versions'}`
@@ -118,13 +159,43 @@ test('engines parser accepts minimum versions written with >= or caret ranges', 
 test('workflow node-version extraction ignores YAML comments', () => {
   const workflow = [
     '# node-version: 99',
-    "node-version: ['22.13.0', 24] # tested versions",
+    'matrix:',
+    "  node-version: ['22.13.0', 24] # tested versions",
     'steps:',
     '  - with:',
     '      node-version: ${{ matrix.node-version }} # evaluated from the matrix',
     '      # node-version: 18'
   ].join('\n');
-  assert.deepEqual(extractWorkflowNodeVersions(workflow), ['22.13.0', '24']);
+  assert.deepEqual(extractWorkflowNodeVersions(workflow), [
+    { version: '22.13.0', inMatrix: true },
+    { version: '24', inMatrix: true }
+  ]);
+});
+
+test('workflow node-version extraction reads block matrix entries', () => {
+  const workflow = [
+    'matrix:',
+    '  node-version:',
+    "    - '22.13.0'",
+    '    - 24'
+  ].join('\n');
+  assert.deepEqual(matrixVersionList(extractWorkflowNodeVersions(workflow)), ['22.13.0', '24']);
+});
+
+test('workflow node-version extraction reads flow-style matrix entries', () => {
+  const workflow = "strategy: { fail-fast: false, matrix: { node-version: ['22.13.0', 24] } }";
+  assert.deepEqual(matrixVersionList(extractWorkflowNodeVersions(workflow)), ['22.13.0', '24']);
+});
+
+test('node-version entries outside the matrix do not count as matrix coverage', () => {
+  const workflow = [
+    'steps:',
+    '  - uses: actions/setup-node@v7',
+    '    with:',
+    '      node-version: 22.13.0'
+  ].join('\n');
+  assert.deepEqual(extractWorkflowNodeVersions(workflow), [{ version: '22.13.0', inMatrix: false }]);
+  assert.deepEqual(matrixVersionList(extractWorkflowNodeVersions(workflow)), []);
 });
 
 test('node-version-file fails with a clear message', () => {
