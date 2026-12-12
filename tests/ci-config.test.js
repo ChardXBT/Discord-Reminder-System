@@ -146,6 +146,37 @@ test('CI also tests the README-recommended Node.js major', () => {
   );
 });
 
+function usesTestJobNodeMatrix(text) {
+  const lines = uncommentedYaml(text).split(/\r?\n/);
+  const jobs = lines.findIndex(line => /^jobs:\s*$/.test(line));
+  if (jobs < 0) return false;
+  const jobsEnd = lines.findIndex((line, index) => index > jobs && /^\S/.test(line));
+  const jobLines = lines.slice(jobs + 1, jobsEnd < 0 ? undefined : jobsEnd);
+  const testJob = jobLines.findIndex(line => /^ {2}test:\s*$/.test(line));
+  if (testJob < 0) return false;
+  const nextJob = jobLines.findIndex((line, index) => index > testJob && /^ {2}\S/.test(line));
+  const body = jobLines.slice(testJob + 1, nextJob < 0 ? undefined : nextJob);
+  const setup = body.findIndex(line => /^\s*-\s+uses:\s*actions\/setup-node@\S+\s*$/.test(line));
+  if (setup < 0) return false;
+  const indent = /^ */.exec(body[setup])[0].length;
+  for (const line of body.slice(setup + 1)) {
+    if (!line.trim()) continue;
+    if (/^ */.exec(line)[0].length <= indent) break;
+    const version = /^\s*node-version:\s*(.*)$/.exec(line);
+    if (version) return /^\$\{\{\s*matrix\.node-version\s*\}\}$/.test(unquoteYamlScalar(version[1]));
+  }
+  return false;
+}
+
+test('the test job actually binds setup-node to its version matrix', () => {
+  assert.ok(usesTestJobNodeMatrix(workflowText), 'test job setup-node must use the node-version matrix');
+  const unusedMatrix = workflowText.replace(
+    /\$\{\{\s*matrix\.node-version\s*\}\}/g,
+    '24',
+  );
+  assert.equal(usesTestJobNodeMatrix(unusedMatrix), false);
+});
+
 test('CI keeps read-only contents permissions and no pull_request_target trigger', () => {
   assert.deepEqual(topLevelYamlBlock(workflowText, 'permissions'), ['contents: read']);
   assert.doesNotMatch(uncommentedYaml(workflowText), /^\s*pull_request_target\s*:/m);

@@ -1,6 +1,7 @@
 import { fetchSnapshot } from './youtube.js';
 const MAX_REQUESTS = 48; // Leave room below the Workers Free external-request limit.
 const MAX_REVIEW_IDS = 20; // Keeps the needs-review log line and cron error bounded.
+const errorType = error => error instanceof Error ? error.name : typeof error;
 
 // Discord item delivery lifecycle: the one declared vocabulary for items.status.
 export const ITEM_STATUS = Object.freeze({
@@ -133,7 +134,8 @@ export class ReminderEngine {
 
   run(config, slot, { snapshot = fetchSnapshot, request = fetch, now = Date.now } = {}) {
     const job = this.tail.then(() => this.check(config, slot, snapshot, request, now));
-    this.tail = job.catch(() => {});
+    // The caller still receives job's rejection; the settled tail only keeps later runs queued after a failure.
+    this.tail = Promise.allSettled([job]).then(() => undefined);
     return job;
   }
 
@@ -203,15 +205,18 @@ export class ReminderEngine {
               ...(item.image_url ? { image: { url: item.image_url } } : {}) }]
           })
         });
-      } catch {
+      } catch (error) {
         this.transition(item.id, ITEM_STATUS.SENDING, ITEM_STATUS.UNCERTAIN);
         await this.storage.sync();
-        console.error('Discord delivery uncertain', item.id);
+        console.error('Discord delivery uncertain', item.id, `request failed (${errorType(error)})`);
         continue;
       }
       if (response.status === 429) {
         let seconds = 60;
-        try { seconds = Number((await response.json()).retry_after) || 60; } catch {}
+        try { seconds = Number((await response.json()).retry_after) || 60; }
+        catch (error) {
+          console.error('Discord rate-limit response parse failed; using 60 second fallback', item.id, errorType(error));
+        }
         seconds = Math.max(1, Math.min(seconds, 86400));
         this.transition(item.id, ITEM_STATUS.SENDING, ITEM_STATUS.PENDING, { retry_at: now() + Math.ceil(seconds * 1000) });
         await this.storage.sync();
@@ -224,13 +229,17 @@ export class ReminderEngine {
         await this.storage.sync();
         throw new Error(`Discord rejected delivery: HTTP ${response.status}`);
       }
-      let message;
-      try { message = response.ok ? await response.json() : null; } catch {}
+      let message, confirmationErrorType;
+      try { message = response.ok ? await response.json() : null; }
+      catch (error) { confirmationErrorType = errorType(error); }
       if (!message || !/^\d+$/.test(message.id || '')) {
-        await response.body?.cancel().catch(() => {});
+        await response.body?.cancel().catch(error => {
+          console.error('Discord response cleanup failed', item.id, errorType(error));
+        });
         this.transition(item.id, ITEM_STATUS.SENDING, ITEM_STATUS.UNCERTAIN);
         await this.storage.sync();
-        console.error('Discord delivery uncertain', item.id);
+        console.error('Discord delivery uncertain', item.id,
+          confirmationErrorType ? `confirmation parse failed (${confirmationErrorType})` : 'missing or invalid message id');
         continue;
       }
       this.transition(item.id, ITEM_STATUS.SENDING, ITEM_STATUS.SENT, { message_id: message.id });

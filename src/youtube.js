@@ -4,6 +4,7 @@ const HEADERS = {
 };
 const MAX_PAGES = 100;
 const MAX_BYTES = 4 * 1024 * 1024;
+const errorType = error => error instanceof Error ? error.name : typeof error;
 
 // Parse JSON or YouTube's escaped string form without executing page JavaScript.
 export function scriptValue(html, pattern) {
@@ -57,11 +58,16 @@ function walk(node, visitor) {
 function imageUrl(thumbnails = []) {
   if (!Array.isArray(thumbnails)) return null;
   return [...thumbnails].sort((a, b) => (b.width || 0) - (a.width || 0)).map(thumbnail => {
+    let url;
     try {
-      const url = new URL(thumbnail.url, 'https://www.youtube.com');
-      if (url.protocol === 'https:' && !url.username && !url.password && !url.port && url.href.length <= 2048 &&
-          ['ytimg.com', 'ggpht.com', 'googleusercontent.com'].some(host => url.hostname === host || url.hostname.endsWith(`.${host}`))) return url.href;
-    } catch {}
+      url = new URL(thumbnail.url, 'https://www.youtube.com');
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      // Thumbnails are untrusted page data; skipping an invalid URL is safe because other allowed thumbnails remain candidates.
+      return null;
+    }
+    if (url.protocol === 'https:' && !url.username && !url.password && !url.port && url.href.length <= 2048 &&
+        ['ytimg.com', 'ggpht.com', 'googleusercontent.com'].some(host => url.hostname === host || url.hostname.endsWith(`.${host}`))) return url.href;
     return null;
   }).find(Boolean) || null;
 }
@@ -116,7 +122,7 @@ export function parsePage(root, kind) {
   return { items: [...items.values()], continuation: [...continuations][0] || null };
 }
 
-async function body(response) {
+async function body(response, label) {
   if (!response.ok) {
     await response.body?.cancel();
     throw new Error(`YouTube HTTP ${response.status}`);
@@ -132,7 +138,11 @@ async function body(response) {
       if (size > MAX_BYTES) throw new Error('YouTube response exceeded the size limit');
       chunks.push(value);
     }
-  } finally { await reader.cancel().catch(() => {}); }
+  } finally {
+    await reader.cancel().catch(error => {
+      console.error('YouTube response body cancel failed', label, errorType(error));
+    });
+  }
   const bytes = new Uint8Array(size);
   let offset = 0;
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
@@ -145,7 +155,7 @@ export async function fetchSource(url, kind, request = fetch) {
   pageUrl.searchParams.set('gl', 'US');
   const html = await body(await request(pageUrl.href, {
     headers: HEADERS, redirect: 'manual', signal: AbortSignal.timeout(20000)
-  }));
+  }), 'initial page');
   const data = scriptValue(html, /(?:var\s+ytInitialData|window\["ytInitialData"\]|ytInitialData)\s*=\s*/);
   const cfg = scriptValue(html, /ytcfg\.set\(\s*(?=\{)/);
   const channelId = data.metadata?.channelMetadataRenderer?.externalId;
@@ -170,7 +180,7 @@ export async function fetchSource(url, kind, request = fetch) {
     const next = JSON.parse(await body(await request('https://www.youtube.com/youtubei/v1/browse?prettyPrint=false', {
       method: 'POST', headers: { ...HEADERS, 'content-type': 'application/json' }, redirect: 'manual',
       signal: AbortSignal.timeout(20000), body: JSON.stringify({ context, continuation: parsed.continuation })
-    })));
+    }), 'continuation'));
     const actions = next.onResponseReceivedActions || next.onResponseReceivedEndpoints;
     const append = actions?.find(a => a.appendContinuationItemsAction)?.appendContinuationItemsAction;
     if (append && (!append.continuationItems || append.continuationItems.length === 0)) {
